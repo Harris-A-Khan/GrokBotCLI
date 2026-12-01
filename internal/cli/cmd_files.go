@@ -83,25 +83,28 @@ func cmdFiles(ctx context.Context, e *env) error {
 		}
 		f.Name = filepath.Base(firstOr(f.Path, f.URL))
 		dest := e.a.get("output", e.a.get("o", f.Name))
-		var w io.Writer = os.Stdout
-		var file *os.File
-		if dest != "-" {
-			if file, err = os.Create(dest); err != nil {
-				return err
-			}
-			defer file.Close()
-			w = file
-		}
-		info, err := x.ReadFile(ctx, ag.ID, f, w, int64(e.a.int("max-mb", 0))<<20)
-		if err != nil {
-			if file != nil {
-				os.Remove(dest)
-			}
+		maxBytes := int64(e.a.int("max-mb", 0)) << 20
+		if dest == "-" {
+			_, err := x.ReadFile(ctx, ag.ID, f, os.Stdout, maxBytes)
 			return err
 		}
-		if dest != "-" {
-			fmt.Fprintf(os.Stderr, "Saved %s (%s, %s)\n", dest, api.HumanSize(info.Size), firstOr(info.Mime, "?"))
+		file, err := os.CreateTemp(filepath.Dir(dest), ".gb-download-*")
+		if err != nil {
+			return err
 		}
+		defer os.Remove(file.Name())
+		info, err := x.ReadFile(ctx, ag.ID, f, file, maxBytes)
+		closeErr := file.Close()
+		if err != nil {
+			return err
+		}
+		if closeErr != nil {
+			return closeErr
+		}
+		if err := os.Rename(file.Name(), dest); err != nil {
+			return err
+		}
+		fmt.Fprintf(os.Stderr, "Saved %s (%s, %s)\n", dest, api.HumanSize(info.Size), firstOr(info.Mime, "?"))
 		return nil
 
 	case "search":

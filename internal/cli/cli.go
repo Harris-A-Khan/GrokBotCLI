@@ -21,7 +21,7 @@ import (
 	"gb/internal/box"
 )
 
-var Version = "0.1.0"
+var Version = "0.1.1"
 
 // args is a tiny flag parser that accepts flags anywhere: --k v, --k=v, -k v, repeated flags, and "--" to stop.
 type args struct {

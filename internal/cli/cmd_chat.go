@@ -36,19 +36,32 @@ func cmdSend(ctx context.Context, e *env) error {
 		return err
 	}
 	r, err := x.Send(ctx, ag, msg, opts)
-	if r != nil {
-		e.emit(r, func(w io.Writer) {
-			fmt.Fprintf(w, "→ %s: %s", ag.Name, r.Delivery)
-			if r.Reason != "" {
-				fmt.Fprintf(w, " (%s)", r.Reason)
-			}
-			fmt.Fprintf(w, "  nonce=%s\n", r.ClientNonce)
-		})
+	if err := checkDelivery(r, err, false); err != nil {
+		return err
 	}
-	if err == nil && r.Delivery == "rejected" {
-		return exitError{1, fmt.Errorf("prompt rejected: %s", r.Reason)}
+	e.emit(r, func(w io.Writer) {
+		fmt.Fprintf(w, "→ %s: %s  nonce=%s\n", ag.Name, r.Delivery, r.ClientNonce)
+	})
+	return nil
+}
+
+// A successful send requires confirmed acceptance. A waiting caller can also
+// follow a prompt that the gateway has acknowledged as pending.
+func checkDelivery(r *api.SendResult, err error, wait bool) error {
+	if r == nil {
+		return err
 	}
-	return err
+	if err == nil && (r.Delivery == "accepted" || (wait && r.Delivery == "pending")) {
+		return nil
+	}
+	status := fmt.Sprintf("prompt delivery: %s (nonce=%s)", r.Delivery, r.ClientNonce)
+	if r.Reason != "" {
+		return fmt.Errorf("%s: %s", status, r.Reason)
+	}
+	if err != nil {
+		return fmt.Errorf("%s: %w", status, err)
+	}
+	return errors.New(status)
 }
 
 func prepareSend(ctx context.Context, e *env) (*api.API, *api.Agent, string, api.SendOpts, error) {
@@ -228,14 +241,8 @@ func cmdAsk(ctx context.Context, e *env) error {
 	wake, _ := activity(ctx, x, busy, &mu)
 
 	r, err := x.Send(ctx, ag, msg, opts)
-	if err != nil {
-		if r != nil && e.json {
-			e.emit(r, nil)
-		}
+	if err := checkDelivery(r, err, true); err != nil {
 		return err
-	}
-	if r.Delivery == "rejected" {
-		return exitError{1, fmt.Errorf("prompt rejected: %s", r.Reason)}
 	}
 	if !e.json && !e.a.bool("quiet") {
 		fmt.Fprintf(os.Stderr, "→ %s (%s), waiting for reply...\n", ag.Name, r.Delivery)
@@ -244,7 +251,6 @@ func cmdAsk(ctx context.Context, e *env) error {
 	showTools := e.a.bool("show-tools")
 	var replies []api.Entry
 	gotBot, quietTicks := false, 0
-	start := time.Now()
 	tick := time.NewTicker(2 * time.Second)
 	defer tick.Stop()
 	for {
@@ -298,7 +304,7 @@ func cmdAsk(ctx context.Context, e *env) error {
 				}
 			}
 		}
-		if !running && (gotBot || time.Since(start) > 90*time.Second) {
+		if !running && gotBot {
 			quietTicks++
 		} else {
 			quietTicks = 0
@@ -315,8 +321,6 @@ func cmdAsk(ctx context.Context, e *env) error {
 	}
 	if e.json {
 		e.emit(map[string]any{"send": r, "entries": replies, "reply": strings.Join(texts, "\n\n"), "done": true}, nil)
-	} else if !gotBot {
-		fmt.Fprintf(os.Stderr, "(%s finished without a reply)\n", ag.Name)
 	}
 	return nil
 }

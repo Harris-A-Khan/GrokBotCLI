@@ -146,11 +146,17 @@ func (a *API) ReadFile(ctx context.Context, agentID string, f File, w io.Writer,
 		if err != nil {
 			return nil, err
 		}
+		if off+int64(len(b)) > info.Size {
+			return nil, fmt.Errorf("%s: received more than the reported %d bytes", info.Name, info.Size)
+		}
+		if len(b) == 0 && off < info.Size {
+			return nil, fmt.Errorf("%s: received %d of %d bytes: %w", info.Name, off, info.Size, io.ErrUnexpectedEOF)
+		}
 		if _, err := w.Write(b); err != nil {
 			return nil, err
 		}
 		off += int64(len(b))
-		if len(b) == 0 || off >= info.Size {
+		if off == info.Size {
 			return info, nil
 		}
 	}
