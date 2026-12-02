@@ -85,6 +85,25 @@ Login never needs a local callback port, so it works the same on a headless serv
 `~/.config/gb/<account>/credentials.json` (mode 0600) and refreshed automatically before they expire.
 Alternatives: `gb login --api-key <key>` or copy `credentials.json` from another machine.
 
+## Interactive chat
+
+Run `gb tui` to browse your bots and groups in a terminal, or `gb tui Researcher`
+to open a bot by name. Chat uses the same account as the other `gb` commands
+and refreshes the latest 100 transcript entries as the bot replies. The sidebar
+shows your synced sections and pinned conversations, including group chats.
+A dot marks unread conversations. Messages render Markdown headings, lists,
+tables, links, quotes and highlighted code blocks.
+
+Use `gb tui --simple` for a conversation picker and a full-width chat. Press
+**Ctrl+S** to switch layouts at any time.
+
+- **↑/↓** to pick a conversation, **Enter** to open it, and **Esc** or **Tab** to return to the list.
+- **Enter** to send a message, **Ctrl+J** to insert a line break.
+- **Page Up/Down** or the mouse wheel to scroll, **Ctrl+End** to jump to the latest reply.
+- **Ctrl+R** to refresh, **Ctrl+C** to quit.
+
+Try `gb tui --demo` for a sample conversation that runs entirely offline.
+
 ## Command reference
 
 Bots and groups can be referenced by id, exact name, or a unique name prefix. Every command accepts `--json`.
@@ -396,7 +415,7 @@ More detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Building from source
 
-Requires Go 1.22+.
+Requires Go 1.23+.
 
 ```sh
 git clone <this repository> && cd GrokBotCLI

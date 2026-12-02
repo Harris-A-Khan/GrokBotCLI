@@ -359,6 +359,10 @@ func (a *API) Send(ctx context.Context, ag *Agent, prompt string, o SendOpts) (*
 	if nonce == "" {
 		nonce = auth.UUID()
 	}
+	res := &SendResult{Target: ag, ClientNonce: nonce, Delivery: "unknown"}
+	if !a.UsesGatewayOverride() {
+		return a.sendThroughBackend(ctx, res, prompt, o)
+	}
 	args := map[string]any{
 		"agentId": ag.ID, "prompt": prompt, "clientNonce": nonce,
 		"directAddressedAcceptance": true, "source": "desktop", "sendSource": "chat", "initiator": "user",
@@ -370,7 +374,6 @@ func (a *API) Send(ctx context.Context, ag *Agent, prompt string, o SendOpts) (*
 	if len(o.AttachmentPaths) > 0 {
 		args["attachmentPaths"], args["attachmentNames"] = o.AttachmentPaths, o.AttachmentNames
 	}
-	res := &SendResult{Target: ag, ClientNonce: nonce, Delivery: "unknown"}
 	var r *struct {
 		Accepted *bool `json:"accepted"`
 	}
@@ -404,6 +407,48 @@ func (a *API) Send(ctx context.Context, ag *Agent, prompt string, o SendOpts) (*
 	return res, nil
 }
 
+// The cloud service dispatches user messages. The gateway still serves transcripts.
+func (a *API) sendThroughBackend(ctx context.Context, res *SendResult, prompt string, opts SendOpts) (*SendResult, error) {
+	request := struct {
+		AgentID         string   `json:"agentId"`
+		MessageID       string   `json:"messageId"`
+		Text            string   `json:"text"`
+		SentAtMs        int64    `json:"sentAtMs,string"`
+		ReplyToID       string   `json:"replyToId,omitempty"`
+		AttachmentPaths []string `json:"attachmentPaths,omitempty"`
+		AttachmentNames []string `json:"attachmentNames,omitempty"`
+	}{
+		AgentID: res.Target.ID, MessageID: res.ClientNonce, Text: prompt, SentAtMs: time.Now().UnixMilli(),
+		ReplyToID: opts.ReplyToID, AttachmentPaths: opts.AttachmentPaths, AttachmentNames: opts.AttachmentNames,
+	}
+	var reply struct {
+		Delivery json.RawMessage `json:"delivery"`
+		Refusal  *struct {
+			FailureCode string `json:"failureCode"`
+			Message     string `json:"message"`
+		} `json:"refusal"`
+	}
+	const method = "aiserver.v1.GrokBotService/SendGrokBotUserMessage"
+	if err := box.Backend(ctx, a.P, method, request, &reply); err != nil {
+		return res, err
+	}
+	if reply.Refusal != nil {
+		res.Delivery = "rejected"
+		res.Reason = firstNonEmpty(reply.Refusal.Message, reply.Refusal.FailureCode, "the backend refused the message")
+		return res, nil
+	}
+	delivery := strings.TrimPrefix(strings.Trim(string(reply.Delivery), `"`), "GROK_BOT_USER_MESSAGE_DELIVERY_")
+	switch delivery {
+	case "1", "2", "3", "ACCEPTED_BOX", "ACCEPTED_TEMPORAL", "DUPLICATE":
+		res.Delivery = "accepted"
+	case "4", "REFUSED":
+		res.Delivery, res.Reason = "rejected", "the backend refused the message"
+	default:
+		res.Reason = "check the transcript before resending, or retry with the same nonce"
+	}
+	return res, nil
+}
+
 type acceptance struct {
 	Delivery, EchoEntryID, Reason string
 }
@@ -425,6 +470,9 @@ func (a *API) Acceptance(ctx context.Context, agentID, nonce string) (*acceptanc
 	out := &acceptance{Delivery: "unknown"}
 	switch r.Outcome {
 	case "found":
+		if r.Record == nil {
+			return nil, errors.New("gateway did not return an acceptance record")
+		}
 		out.Delivery = r.Record.Status
 		if r.Record.EchoEntryID != nil {
 			out.EchoEntryID = *r.Record.EchoEntryID

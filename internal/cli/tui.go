@@ -1,0 +1,478 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textarea"
+	"github.com/charmbracelet/bubbles/viewport"
+	tea "github.com/charmbracelet/bubbletea"
+	"github.com/charmbracelet/glamour"
+
+	"gb/internal/api"
+	"gb/internal/auth"
+)
+
+type chatClient interface {
+	Agents(context.Context, bool) ([]api.Agent, error)
+	Sidebar(context.Context) (api.Sidebar, error)
+	Tail(context.Context, string, int, float64) (*api.Page, error)
+	Send(context.Context, *api.Agent, string, api.SendOpts) (*api.SendResult, error)
+}
+
+func cmdTUI(ctx context.Context, e *env) error {
+	if e.json || len(e.a.pos) > 1 {
+		return usage("gb tui [bot] [--simple] [--demo] [--account NAME]")
+	}
+	var client chatClient
+	if e.a.bool("demo") {
+		client = newChatDemo()
+	} else {
+		x, err := e.API()
+		if err != nil {
+			return err
+		}
+		client = x
+	}
+	model := newChatModel(ctx, client)
+	model.demo = e.a.bool("demo")
+	model.simple = e.a.bool("simple")
+	if len(e.a.pos) == 1 {
+		model.initial = e.a.pos[0]
+	}
+	_, err := tea.NewProgram(model, tea.WithContext(ctx), tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
+	if errors.Is(err, tea.ErrProgramKilled) && ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return err
+}
+
+const chatHistoryLimit = 100
+
+type chatTick time.Time
+
+type chatRoster struct {
+	bots []api.Agent
+	err  error
+}
+
+type chatSidebar struct {
+	layout api.Sidebar
+	err    error
+}
+
+type chatHistory struct {
+	botID      string
+	generation int
+	entries    []api.Entry
+	err        error
+}
+
+type chatSent struct {
+	botID    string
+	rejected bool
+	err      error
+}
+
+type chatAttempt struct {
+	prompt string
+	nonce  string
+}
+
+type chatModel struct {
+	ctx     context.Context
+	client  chatClient
+	demo    bool
+	simple  bool
+	initial string
+
+	bots              []api.Agent
+	layout            api.Sidebar
+	sidebarRows       []chatSidebarRow
+	sidebarLoading    bool
+	sidebarErr        error
+	selected          string
+	composing         bool
+	rosterLoading     bool
+	historyLoading    bool
+	historyGeneration int
+	ticks             int
+	rosterErr         error
+	historyErr        error
+	entries           []api.Entry
+	drafts            map[string]string
+	sending           map[string]bool
+	sendErrors        map[string]error
+	attempts          map[string]chatAttempt
+
+	width, height int
+	composer      textarea.Model
+	transcript    viewport.Model
+	markdown      *glamour.TermRenderer
+	messageCache  map[string]string
+}
+
+func newChatModel(ctx context.Context, client chatClient) *chatModel {
+	composer := textarea.New()
+	composer.SetPromptFunc(2, func(line int) string {
+		if line == 0 {
+			return "› "
+		}
+		return "  "
+	})
+	composer.Placeholder = "Write a message"
+	composer.ShowLineNumbers = false
+	composer.CharLimit = 0
+	composer.FocusedStyle.CursorLine = composer.FocusedStyle.Base
+	return &chatModel{
+		ctx: ctx, client: client, composer: composer, transcript: viewport.New(1, 1),
+		drafts: map[string]string{}, sending: map[string]bool{}, sendErrors: map[string]error{},
+		attempts: map[string]chatAttempt{},
+	}
+}
+
+func (m *chatModel) Init() tea.Cmd {
+	return tea.Batch(m.loadRoster(), m.loadSidebar(), nextChatTick())
+}
+
+func nextChatTick() tea.Cmd {
+	return tea.Tick(3*time.Second, func(t time.Time) tea.Msg { return chatTick(t) })
+}
+
+func (m *chatModel) loadRoster() tea.Cmd {
+	if m.rosterLoading {
+		return nil
+	}
+	m.rosterLoading = true
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 20*time.Second)
+		defer cancel()
+		bots, err := m.client.Agents(ctx, true)
+		return chatRoster{bots, err}
+	}
+}
+
+func (m *chatModel) loadSidebar() tea.Cmd {
+	if m.sidebarLoading {
+		return nil
+	}
+	m.sidebarLoading = true
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 20*time.Second)
+		defer cancel()
+		sidebar, err := m.client.Sidebar(ctx)
+		return chatSidebar{sidebar, err}
+	}
+}
+
+func (m *chatModel) loadHistory() tea.Cmd {
+	if m.selected == "" || m.historyLoading {
+		return nil
+	}
+	m.historyLoading = true
+	id, generation := m.selected, m.historyGeneration
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 20*time.Second)
+		defer cancel()
+		page, err := m.client.Tail(ctx, id, chatHistoryLimit, 0)
+		msg := chatHistory{botID: id, generation: generation, err: err}
+		if page != nil {
+			msg.entries = page.Entries
+		}
+		return msg
+	}
+}
+
+func (m *chatModel) selectBot(id string) tea.Cmd {
+	if m.selected == id {
+		return nil
+	}
+	if m.selected != "" {
+		m.drafts[m.selected] = m.composer.Value()
+	}
+	m.selected = id
+	m.composer.SetValue(m.drafts[id])
+	m.entries, m.historyErr, m.historyLoading = nil, nil, false
+	m.historyGeneration++
+	m.transcript.SetContent("")
+	m.transcript.GotoTop()
+	return m.loadHistory()
+}
+
+func (m *chatModel) selectedIndex() int {
+	for i := range m.bots {
+		if m.bots[i].ID == m.selected {
+			return i
+		}
+	}
+	return -1
+}
+
+func (m *chatModel) acceptRoster(msg chatRoster) tea.Cmd {
+	m.rosterLoading, m.rosterErr = false, msg.err
+	if msg.err != nil {
+		return nil
+	}
+	m.bots = append(m.bots[:0], msg.bots...)
+	m.orderRoster()
+	if m.selectedIndex() >= 0 {
+		return nil
+	}
+	if len(m.bots) == 0 {
+		m.composing = false
+		m.composer.Blur()
+		return m.selectBot("")
+	}
+	if m.initial != "" {
+		target := m.initial
+		m.initial = ""
+		var matches []string
+		for _, bot := range m.bots {
+			if strings.EqualFold(target, bot.ID) {
+				return tea.Batch(m.selectBot(bot.ID), m.focusComposer(true))
+			}
+			if strings.EqualFold(target, bot.Name) {
+				matches = append(matches, bot.ID)
+			}
+		}
+		switch len(matches) {
+		case 0:
+			m.rosterErr = fmt.Errorf("No conversation named %q", target)
+		case 1:
+			return tea.Batch(m.selectBot(matches[0]), m.focusComposer(true))
+		default:
+			m.rosterErr = fmt.Errorf("Multiple conversations named %q; open one from the list", target)
+		}
+	}
+	return m.selectBot(m.bots[0].ID)
+}
+
+type chatSidebarRow struct {
+	heading  string
+	botIndex int
+}
+
+func (m *chatModel) orderRoster() {
+	sorted := append([]api.Agent(nil), m.bots...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return strings.ToLower(sorted[i].Name) < strings.ToLower(sorted[j].Name)
+	})
+	byID := make(map[string]api.Agent, len(sorted))
+	var visible, hidden []string
+	for _, bot := range sorted {
+		byID[bot.ID] = bot
+		if bot.IsHiddenFromSidebar {
+			hidden = append(hidden, bot.ID)
+		} else {
+			visible = append(visible, bot.ID)
+		}
+	}
+
+	m.bots, m.sidebarRows = m.bots[:0], m.sidebarRows[:0]
+	addSection := func(name string, ids []string, showHidden, showEmpty bool) {
+		if name != "" {
+			m.sidebarRows = append(m.sidebarRows, chatSidebarRow{heading: name})
+		}
+		start := len(m.bots)
+		for _, id := range ids {
+			bot, exists := byID[id]
+			if !exists || bot.IsHiddenFromSidebar != showHidden {
+				continue
+			}
+			delete(byID, id)
+			m.sidebarRows = append(m.sidebarRows, chatSidebarRow{botIndex: len(m.bots)})
+			m.bots = append(m.bots, bot)
+		}
+		if len(m.bots) == start && name != "" && !showEmpty {
+			m.sidebarRows = m.sidebarRows[:len(m.sidebarRows)-1]
+		}
+	}
+
+	addSection("Pinned", m.layout.Pinned, false, false)
+	for _, section := range m.layout.Sections {
+		addSection(section.Name, section.AgentIDs, false, true)
+	}
+	name := ""
+	if len(m.sidebarRows) > 0 {
+		name = "Other bots"
+	}
+	addSection(name, visible, false, false)
+	addSection("Hidden", hidden, true, false)
+}
+
+func (m *chatModel) focusComposer(focus bool) tea.Cmd {
+	m.composing = focus && m.selected != ""
+	if m.composing {
+		return m.composer.Focus()
+	}
+	m.composer.Blur()
+	return nil
+}
+
+func (m *chatModel) send() tea.Cmd {
+	index := m.selectedIndex()
+	prompt := strings.TrimSpace(m.composer.Value())
+	if index < 0 || prompt == "" || m.sending[m.selected] {
+		return nil
+	}
+	bot := m.bots[index]
+	attempt := m.attempts[bot.ID]
+	if attempt.prompt != prompt {
+		attempt = chatAttempt{prompt, auth.UUID()}
+		m.attempts[bot.ID] = attempt
+	}
+	m.sending[bot.ID] = true
+	delete(m.sendErrors, bot.ID)
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(m.ctx, 2*time.Minute)
+		defer cancel()
+		result, err := m.client.Send(ctx, &bot, prompt, api.SendOpts{ClientNonce: attempt.nonce})
+		return chatSent{bot.ID, result != nil && result.Delivery == "rejected", checkDelivery(result, err, false)}
+	}
+}
+
+func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.resize(msg.Width, msg.Height)
+		m.renderHistory()
+		return m, nil
+	case chatTick:
+		m.ticks++
+		var roster tea.Cmd
+		if m.ticks%4 == 0 {
+			roster = tea.Batch(m.loadRoster(), m.loadSidebar())
+		}
+		return m, tea.Batch(nextChatTick(), m.loadHistory(), roster)
+	case chatRoster:
+		cmd := m.acceptRoster(msg)
+		m.renderHistory()
+		return m, cmd
+	case chatSidebar:
+		m.sidebarLoading, m.sidebarErr = false, msg.err
+		if msg.err == nil {
+			m.layout = msg.layout
+			m.orderRoster()
+		}
+		return m, nil
+	case chatHistory:
+		if msg.botID != m.selected || msg.generation != m.historyGeneration {
+			return m, nil
+		}
+		m.historyLoading, m.historyErr = false, msg.err
+		if msg.err == nil {
+			m.entries = msg.entries
+			m.renderHistory()
+		}
+		return m, nil
+	case chatSent:
+		delete(m.sending, msg.botID)
+		if msg.err == nil || msg.rejected {
+			delete(m.attempts, msg.botID)
+		}
+		if msg.err != nil {
+			m.sendErrors[msg.botID] = msg.err
+		} else {
+			delete(m.drafts, msg.botID)
+			if msg.botID == m.selected {
+				m.composer.Reset()
+				m.transcript.GotoBottom()
+			}
+		}
+		if msg.botID == m.selected {
+			return m, tea.Batch(m.loadHistory(), m.loadRoster())
+		}
+		return m, nil
+	case tea.KeyMsg:
+		return m, m.key(msg)
+	case tea.MouseMsg:
+		if !m.showSidebar() && !m.composing {
+			return m, nil
+		}
+		if m.showSidebar() && msg.X < m.sidebarWidth() {
+			return m, nil
+		}
+		var cmd tea.Cmd
+		m.transcript, cmd = m.transcript.Update(msg)
+		return m, cmd
+	}
+
+	if m.composing {
+		var cmd tea.Cmd
+		m.composer, cmd = m.composer.Update(msg)
+		return m, cmd
+	}
+	return m, nil
+}
+
+func (m *chatModel) key(key tea.KeyMsg) tea.Cmd {
+	if key.String() == "ctrl+c" {
+		return tea.Quit
+	}
+	if !m.fits() {
+		return nil
+	}
+	switch key.String() {
+	case "tab", "shift+tab":
+		return m.focusComposer(!m.composing)
+	case "esc":
+		return m.focusComposer(false)
+	case "ctrl+r":
+		return tea.Batch(m.loadRoster(), m.loadSidebar(), m.loadHistory())
+	case "ctrl+s":
+		followLatest := m.transcript.AtBottom()
+		m.simple = !m.simple
+		m.resize(m.width, m.height)
+		m.renderHistory()
+		if followLatest {
+			m.transcript.GotoBottom()
+		}
+		return nil
+	case "pgup":
+		m.transcript.ViewUp()
+		return nil
+	case "pgdown":
+		m.transcript.ViewDown()
+		return nil
+	case "ctrl+end":
+		m.transcript.GotoBottom()
+		return nil
+	}
+
+	if !m.composing {
+		index := m.selectedIndex()
+		switch key.String() {
+		case "up", "k":
+			if index > 0 {
+				return m.selectBot(m.bots[index-1].ID)
+			}
+		case "down", "j":
+			if index >= 0 && index+1 < len(m.bots) {
+				return m.selectBot(m.bots[index+1].ID)
+			}
+		case "enter", "right":
+			return m.focusComposer(true)
+		case "q":
+			return tea.Quit
+		}
+		return nil
+	}
+	if m.sending[m.selected] {
+		return nil
+	}
+	switch key.String() {
+	case "enter":
+		return m.send()
+	case "ctrl+j", "alt+enter":
+		m.composer.InsertRune('\n')
+		return nil
+	}
+
+	var cmd tea.Cmd
+	m.composer, cmd = m.composer.Update(key)
+	return cmd
+}

@@ -8,7 +8,7 @@ the box, call its API, follow its event stream — without a desktop.
 gb / gbd / gbdiscord
    │
    ├── Cursor backend (https://api2.cursor.sh, Connect RPC, JSON)
-   │      sign-in, token refresh, EnsureSandBox, teams, group chats with people, Slack install links
+   │      sign-in, token refresh, EnsureSandBox, message submission, teams
    │
    └── Box gateway (https://<pod>.cursorvm.com)
           POST /api/<method>   JSON request/response   (docs/GATEWAY_METHODS.md)
@@ -32,15 +32,16 @@ Because nothing listens for a callback, the flow works unchanged on a server rea
 ## Connecting to the box
 
 `aiserver.v1.GrokBotService/EnsureSandBox {wake, supportsAsleepBox}` returns `gatewayUrl`, `gatewayToken`,
-`networkToken` and `runState`. Gateway requests carry `Authorization: Bearer <gatewayToken>` and
-`x-anyrun-network-token`. The connection is cached; on 401/403 it is re-provisioned once (single-flight, so many
+`runState` and routing credentials. Gateway requests carry the issued bearer token and routing headers, including
+`x-anyrun-port-token` when provided. The connection is cached; on 401/403 it is re-provisioned once (single-flight, so many
 concurrent calls trigger one refresh), and on 417 / `pod_hibernated` the box is woken and the call retried.
 
 ## Messages and transcripts
 
-- `sendPrompt {agentId, prompt, clientNonce, replyToId?, attachmentPaths?}` returns `{accepted}`. Delivery is
-  confirmed with `promptAcceptanceStatus {accountSlot: "host", clientNonce}` when the reply is inconclusive; a
-  `not-found` result is the only case where resending (with the same nonce) is safe.
+- Signed-in profiles submit messages through the backend RPC `SendGrokBotUserMessage`. The CLI sends
+  its message nonce as `messageId` and reports success only on explicit acceptance or duplicate recognition.
+  If delivery is unconfirmed, check the transcript and reuse the same nonce before retrying.
+- Explicit gateway-only configurations continue to use `sendPrompt` and `promptAcceptanceStatus`.
 - A message to a bot that is already working joins its current turn. Different bots are independent.
 - Transcript entries have kinds `message`, `send-message` (with ~26 sub-types: text, attachment, question
   widget, form, secret request, approval cards, drafts, …), `user-attachment`, `tool-call`, `notice`, `event`, ….

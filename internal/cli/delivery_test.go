@@ -1,12 +1,18 @@
 package cli
 
 import (
+	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
+
+	"gb/internal/api"
+	"gb/internal/config"
 )
 
 func useTestGateway(t *testing.T, methods map[string]string) {
@@ -77,6 +83,99 @@ func TestDownloadReplacesOutputOnlyOnSuccess(t *testing.T) {
 			entries, err := os.ReadDir(dir)
 			if err != nil || len(entries) != 1 {
 				t.Fatalf("output directory entries = %v, err = %v", entries, err)
+			}
+		})
+	}
+}
+
+func TestCloudRouteRefreshAndDelivery(t *testing.T) {
+	t.Setenv("GB_HOME", t.TempDir())
+	t.Setenv("GB_PROFILE", "test")
+	t.Setenv("CURSOR_ACCESS_TOKEN", "synthetic-session")
+	t.Setenv("GB_GATEWAY_URL", "")
+	t.Setenv("GB_GATEWAY_TOKEN", "")
+	t.Setenv("GB_ALLOW_LOCAL_GATEWAY", "1")
+
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Anyrun-Port-Token") != "synthetic-route-token" {
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, "The request could not be routed")
+			return
+		}
+		if r.URL.Path != "/api/listAgents" {
+			t.Errorf("unexpected gateway request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		fmt.Fprint(w, `[{"id":"bot-id","name":"TestBot"}]`)
+	}))
+	t.Cleanup(gateway.Close)
+	profile, err := config.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := profile.SaveBox(&config.BoxConn{GatewayURL: gateway.URL, GatewayToken: "old-token"}); err != nil {
+		t.Fatal(err)
+	}
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer synthetic-session" {
+			t.Error("backend did not receive the test session")
+		}
+		switch r.URL.Path {
+		case "/aiserver.v1.GrokBotService/EnsureSandBox":
+			fmt.Fprintf(w, `{"gatewayUrl":%q,"gatewayToken":"synthetic-gateway-token","gatewayPortToken":"synthetic-route-token"}`, gateway.URL)
+		case "/aiserver.v1.GrokBotService/GetGrokBotUserRuntimeSettings":
+			body, err := io.ReadAll(r.Body)
+			if err != nil || string(body) != "{}" {
+				t.Errorf("runtime settings expects an empty object, got %q (%v)", body, err)
+			}
+			fmt.Fprint(w, `{"settings":{"pinnedAgents":{"agentIds":["pin"]},"sidebarSections":{"sections":[{"id":"section","name":"Projects","agentIds":["bot-id"]}]}}}`)
+		case "/aiserver.v1.GrokBotService/SendGrokBotUserMessage":
+			var request struct {
+				AgentID, MessageID, Text, SentAtMs, ReplyToID string
+			}
+			if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
+				t.Errorf("invalid send request: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			if request.AgentID != "bot-id" || request.MessageID != "test-nonce" || request.SentAtMs == "" || request.ReplyToID != "reply-id" {
+				t.Errorf("unexpected send request: %+v", request)
+			}
+			switch request.Text {
+			case "accepted":
+				fmt.Fprint(w, `{"delivery":"GROK_BOT_USER_MESSAGE_DELIVERY_ACCEPTED_BOX"}`)
+			case "duplicate":
+				fmt.Fprint(w, `{"delivery":3}`)
+			case "refused":
+				fmt.Fprint(w, `{"delivery":"GROK_BOT_USER_MESSAGE_DELIVERY_REFUSED","refusal":{"failureCode":"TEST_REFUSAL"}}`)
+			default:
+				fmt.Fprint(w, `{"dispatched":true}`)
+			}
+		default:
+			t.Errorf("unexpected backend request: %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(backend.Close)
+	t.Setenv("GB_BACKEND_URL", backend.URL)
+
+	client, err := api.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sidebar, err := client.Sidebar(context.Background())
+	if err != nil || len(sidebar.Sections) != 1 || sidebar.Sections[0].Name != "Projects" || len(sidebar.Pinned) != 1 || sidebar.Pinned[0] != "pin" {
+		t.Fatalf("unexpected sidebar: %+v (%v)", sidebar, err)
+	}
+	for _, tc := range []struct {
+		text string
+		want int
+	}{{"accepted", 0}, {"duplicate", 0}, {"refused", 1}, {"unknown", 1}} {
+		t.Run(tc.text, func(t *testing.T) {
+			if code := Run([]string{"send", "TestBot", tc.text, "--nonce", "test-nonce", "--reply-to", "reply-id"}); code != tc.want {
+				t.Fatalf("exit code = %d, want %d", code, tc.want)
 			}
 		})
 	}

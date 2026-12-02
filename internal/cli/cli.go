@@ -21,7 +21,7 @@ import (
 	"gb/internal/box"
 )
 
-var Version = "0.1.1"
+var Version = "0.1.2-dev"
 
 // args is a tiny flag parser that accepts flags anywhere: --k v, --k=v, -k v, repeated flags, and "--" to stop.
 type args struct {
@@ -31,7 +31,7 @@ type args struct {
 
 var boolFlags = map[string]bool{
 	"json": true, "help": true, "h": true, "all": true, "show-tools": true, "approvals": true,
-	"wake": true, "all-accounts": true, "A": true, "check": true, "keep-session": true, "reauth": true, "no-listen": true, "force": true, "clear": true, "dismiss": true, "always": true, "never": true, "webhook": true, "exact": true, "off": true, "fail": true, "send": true, "no-browser": true, "groups": true, "quiet": true, "q": true, "fresh": true, "raw": true,
+	"wake": true, "all-accounts": true, "A": true, "check": true, "keep-session": true, "reauth": true, "no-listen": true, "force": true, "clear": true, "dismiss": true, "always": true, "never": true, "webhook": true, "exact": true, "off": true, "fail": true, "send": true, "no-browser": true, "groups": true, "quiet": true, "q": true, "fresh": true, "raw": true, "demo": true, "simple": true,
 }
 
 var shortAlias = map[string]string{"n": "limit", "h": "help", "q": "quiet", "d": "description", "m": "member", "f": "file", "t": "timeout", "o": "output"}
@@ -210,6 +210,7 @@ func commands() []command {
 		{"ask", "ask <bot|group> <message|-> — send and print the reply when the bot finishes", cmdAsk},
 		{"log", "log <bot|group> [-n 30] [--before SEQ] [--after ENTRY_ID] — conversation history", cmdLog},
 		{"thread", "thread <bot|group> <rootEntryId> — one reply thread", cmdThread},
+		{"tui", "Open interactive Grok Bot chat [bot] [--simple] [--demo]", cmdTUI},
 		{"watch", "watch [bot|group ...] [--approvals] — live stream of new messages", cmdWatch},
 		{"events", "events [--channel NAME] — raw gateway event stream as NDJSON (debugging)", cmdEvents},
 		{"search", "search <query> [-n 20] — search messages across all bots", cmdSearch},

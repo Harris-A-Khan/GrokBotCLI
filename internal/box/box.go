@@ -75,13 +75,16 @@ func checkGatewayURL(raw string) (string, error) {
 
 // EnsureResult is the subset of EnsureSandBoxResponse we use (plus the raw body for `gb box status --json`).
 type EnsureResult struct {
-	GatewayURL           string `json:"gatewayUrl"`
-	GatewayToken         string `json:"gatewayToken"`
-	NetworkToken         string `json:"networkToken"`
-	RunState             string `json:"runState"`
-	Cluster              string `json:"cluster"`
-	PodID                string `json:"podId"`
-	ImageUpdateAvailable bool   `json:"imageUpdateAvailable"`
+	GatewayURL           string            `json:"gatewayUrl"`
+	GatewayToken         string            `json:"gatewayToken"`
+	NetworkToken         string            `json:"networkToken"`
+	AnyrunNetworkToken   string            `json:"anyrunNetworkToken"`
+	GatewayHeaders       map[string]string `json:"gatewayHeaders"`
+	GatewayPortToken     string            `json:"gatewayPortToken"`
+	RunState             string            `json:"runState"`
+	Cluster              string            `json:"cluster"`
+	PodID                string            `json:"podId"`
+	ImageUpdateAvailable bool              `json:"imageUpdateAvailable"`
 }
 
 func backendCall(ctx context.Context, c *config.Credentials, rpc string, body any, out any) (int, error) {
@@ -161,7 +164,26 @@ func Ensure(ctx context.Context, p *config.Profile, wake bool) (*config.BoxConn,
 	if err != nil {
 		return nil, r, err
 	}
-	conn := &config.BoxConn{GatewayURL: gw, GatewayToken: r.GatewayToken, NetworkToken: r.NetworkToken, RunState: r.RunState, SavedAtMs: time.Now().UnixMilli()}
+	networkToken := r.AnyrunNetworkToken
+	if networkToken == "" {
+		networkToken = r.NetworkToken
+	}
+	headers := make(map[string]string)
+	if r.GatewayPortToken != "" {
+		headers["x-anyrun-port-token"] = r.GatewayPortToken
+	}
+	for name, value := range r.GatewayHeaders {
+		switch strings.ToLower(name) {
+		case "authorization", "x-anyrun-network-token", "x-anyrun-port-token", "x-sand-gateway-token":
+			if value != "" {
+				headers[strings.ToLower(name)] = value
+			}
+		}
+	}
+	conn := &config.BoxConn{
+		GatewayURL: gw, GatewayToken: r.GatewayToken, NetworkToken: networkToken,
+		Headers: headers, RunState: r.RunState, SavedAtMs: time.Now().UnixMilli(),
+	}
 	return conn, r, p.SaveBox(conn)
 }
 
@@ -178,11 +200,16 @@ func New(p *config.Profile) *Client {
 	return &Client{P: p, HTTP: &http.Client{Timeout: 60 * time.Second, CheckRedirect: auth.HTTP.CheckRedirect}}
 }
 
+// UsesGatewayOverride reports whether the caller supplied gateway-only credentials.
+func (c *Client) UsesGatewayOverride() bool {
+	return os.Getenv("GB_GATEWAY_URL") != "" && os.Getenv("GB_GATEWAY_TOKEN") != ""
+}
+
 // connection returns the gateway connection. stale != nil means that connection just failed and must be
 // replaced; concurrent callers that saw the same stale connection share one EnsureSandBox (single-flight).
 func (c *Client) connection(ctx context.Context, stale *config.BoxConn, wake bool) (*config.BoxConn, error) {
-	if env := os.Getenv("GB_GATEWAY_URL"); env != "" && os.Getenv("GB_GATEWAY_TOKEN") != "" {
-		gw, err := checkGatewayURL(env)
+	if c.UsesGatewayOverride() {
+		gw, err := checkGatewayURL(os.Getenv("GB_GATEWAY_URL"))
 		return &config.BoxConn{GatewayURL: gw, GatewayToken: os.Getenv("GB_GATEWAY_TOKEN"), NetworkToken: os.Getenv("GB_GATEWAY_NETWORK_TOKEN")}, err
 	}
 	c.mu.Lock()
@@ -192,8 +219,10 @@ func (c *Client) connection(ctx context.Context, stale *config.BoxConn, wake boo
 	}
 	if stale == nil {
 		if b, err := c.P.Box(); err == nil && b.GatewayURL != "" {
-			c.conn = b
-			return b, nil
+			if _, err := checkGatewayURL(b.GatewayURL); err == nil {
+				c.conn = b
+				return b, nil
+			}
 		}
 	}
 	b, _, err := Ensure(ctx, c.P, wake)
@@ -208,6 +237,9 @@ func (c *Client) headers(b *config.BoxConn, h http.Header) {
 	h.Set("authorization", "Bearer "+b.GatewayToken)
 	if b.NetworkToken != "" {
 		h.Set("x-anyrun-network-token", b.NetworkToken)
+	}
+	for name, value := range b.Headers {
+		h.Set(name, value)
 	}
 	h.Set("x-sand-slim-avatars", "1")
 }
@@ -248,7 +280,8 @@ func (c *Client) Call(ctx context.Context, method string, args any, out any) err
 		}
 		raw, _ := io.ReadAll(io.LimitReader(res.Body, 32<<20))
 		res.Body.Close()
-		if attempt < 2 && (res.StatusCode == 401 || res.StatusCode == 403 || asleep(res)) {
+		unroutable := res.StatusCode == 404 && strings.EqualFold(strings.TrimSpace(string(raw)), "The request could not be routed")
+		if attempt < 2 && (res.StatusCode == 401 || res.StatusCode == 403 || asleep(res) || unroutable) {
 			stale, wake = b, asleep(res)
 			if wake {
 				if err := c.waitAwake(ctx); err != nil {
@@ -308,16 +341,14 @@ func (c *Client) waitAwake(ctx context.Context) error {
 	return errors.New("box did not wake up within 3 minutes")
 }
 
-// Health checks GET /health (network token only, as the app does).
+// Health checks GET /health using the active gateway route.
 func (c *Client) Health(ctx context.Context) error {
 	b, err := c.connection(ctx, nil, false)
 	if err != nil {
 		return err
 	}
 	req, _ := http.NewRequestWithContext(ctx, "GET", b.GatewayURL+"/health", nil)
-	if b.NetworkToken != "" {
-		req.Header.Set("x-anyrun-network-token", b.NetworkToken)
-	}
+	c.headers(b, req.Header)
 	res, err := c.HTTP.Do(req)
 	if err != nil {
 		return err

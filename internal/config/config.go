@@ -20,7 +20,7 @@ const (
 	// Prod auth client id used by the Grok Bot desktop app (electron-main/main-core.cjs).
 	DefaultClientID = "KbZUR41cY7W6zRSdpSUJ7I7mLYBKOCmB"
 	// Client version reported to the backend. Old versions may get SAND_CLIENT_UPDATE_REQUIRED.
-	DefaultClientVersion = "0.70.2"
+	DefaultClientVersion = "1.6.0"
 )
 
 type Credentials struct {
@@ -32,11 +32,12 @@ type Credentials struct {
 
 // BoxConn is the gateway connection returned by EnsureSandBox.
 type BoxConn struct {
-	GatewayURL   string `json:"gatewayUrl"`
-	GatewayToken string `json:"gatewayToken"`
-	NetworkToken string `json:"networkToken,omitempty"`
-	RunState     string `json:"runState,omitempty"`
-	SavedAtMs    int64  `json:"savedAtMs"`
+	GatewayURL   string            `json:"gatewayUrl"`
+	GatewayToken string            `json:"gatewayToken"`
+	NetworkToken string            `json:"networkToken,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
+	RunState     string            `json:"runState,omitempty"`
+	SavedAtMs    int64             `json:"savedAtMs"`
 }
 
 type Profile struct {

@@ -37,6 +37,8 @@ var HTTP = &http.Client{
 
 var ErrPolicy = errors.New("sign-in blocked by organization device policy (sign_in_policy_violation)")
 
+var ErrNotLoggedIn = errors.New("not logged in; run `gb login`")
+
 // ErrSignedOut means the refresh token was refused and the user must log in again.
 var ErrSignedOut = errors.New("session expired or revoked; run `gb login`")
 
@@ -290,7 +292,7 @@ func Session(ctx context.Context, p *config.Profile) (*config.Credentials, error
 		return nil, err
 	}
 	if c.AccessToken == "" && c.RefreshToken == "" {
-		return nil, errors.New("not logged in; run `gb login`")
+		return nil, ErrNotLoggedIn
 	}
 	exp := Expiry(c.AccessToken)
 	if c.AccessToken != "" && (exp.IsZero() || time.Until(exp) > 5*time.Minute) {
