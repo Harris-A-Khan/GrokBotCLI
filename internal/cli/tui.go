@@ -22,6 +22,7 @@ type chatClient interface {
 	Sidebar(context.Context) (api.Sidebar, error)
 	Tail(context.Context, string, int, float64) (*api.Page, error)
 	Send(context.Context, *api.Agent, string, api.SendOpts) (*api.SendResult, error)
+	SubmitReview(context.Context, string, api.CardReview, api.CardResponse) error
 }
 
 func cmdTUI(ctx context.Context, e *env) error {
@@ -108,6 +109,8 @@ type chatModel struct {
 	sending           map[string]bool
 	sendErrors        map[string]error
 	attempts          map[string]chatAttempt
+	cardActions       map[string]string
+	cardPanel         *chatCardPanel
 
 	width, height int
 	composer      textarea.Model
@@ -131,7 +134,7 @@ func newChatModel(ctx context.Context, client chatClient) *chatModel {
 	return &chatModel{
 		ctx: ctx, client: client, composer: composer, transcript: viewport.New(1, 1),
 		drafts: map[string]string{}, sending: map[string]bool{}, sendErrors: map[string]error{},
-		attempts: map[string]chatAttempt{},
+		attempts: map[string]chatAttempt{}, cardActions: map[string]string{},
 	}
 }
 
@@ -340,6 +343,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
 		m.renderHistory()
+		m.renderCard()
 		return m, nil
 	case chatTick:
 		m.ticks++
@@ -387,9 +391,16 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			return m, tea.Batch(m.loadHistory(), m.loadRoster())
 		}
 		return m, nil
+	case chatCardResult:
+		return m, m.updateCard(msg)
 	case tea.KeyMsg:
 		return m, m.key(msg)
 	case tea.MouseMsg:
+		if m.cardPanel != nil {
+			var cmd tea.Cmd
+			m.cardPanel.viewport, cmd = m.cardPanel.viewport.Update(msg)
+			return m, cmd
+		}
 		if !m.showSidebar() && !m.composing {
 			return m, nil
 		}
@@ -416,7 +427,13 @@ func (m *chatModel) key(key tea.KeyMsg) tea.Cmd {
 	if !m.fits() {
 		return nil
 	}
+	if m.cardPanel != nil {
+		return m.cardAction(key.String())
+	}
 	switch key.String() {
+	case "ctrl+g":
+		m.openCards()
+		return nil
 	case "tab", "shift+tab":
 		return m.focusComposer(!m.composing)
 	case "esc":

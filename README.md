@@ -97,6 +97,12 @@ tables, links, quotes and highlighted code blocks.
 Use `gb tui --simple` for a conversation picker and a full-width chat. Press
 **Ctrl+S** to switch layouts at any time.
 
+Press **Ctrl+G** to review cards in the current conversation. Use **←/→** to
+choose a card and **Page Up/Down** to read it. For an email draft, press **S**
+to review sending or **D** to review discarding, then **Y** to confirm.
+For choice questions, select an option and press **Enter** to review your answer,
+then **Y** to submit. **Esc** cancels confirmation or closes the review.
+
 - **↑/↓** to pick a conversation, **Enter** to open it, and **Esc** or **Tab** to return to the list.
 - **Enter** to send a message, **Ctrl+J** to insert a line break.
 - **Page Up/Down** or the mouse wheel to scroll, **Ctrl+End** to jump to the latest reply.

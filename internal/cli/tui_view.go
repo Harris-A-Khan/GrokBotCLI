@@ -89,6 +89,18 @@ func (m *chatModel) renderHistory() {
 			continue
 		}
 		body := chatText(entry.Body())
+		if review := entry.ReviewCard(); review != nil {
+			status := m.cardActions[m.cardKey(entry.ID)]
+			if status == "" {
+				status = "Ctrl+G Review"
+			}
+			if review.Email != nil {
+				body = "Email draft · " + chatText(review.Email.Subject)
+			}
+			body += "\n" + status
+		} else if entry.Message != nil && entry.Message.Type == "email-draft" && entry.DraftSendState != "" {
+			body = "Email draft · " + chatText(entry.DraftSendState)
+		}
 		if strings.TrimSpace(body) == "" {
 			continue
 		}
@@ -233,6 +245,8 @@ func (m *chatModel) status() (string, lipgloss.Style) {
 		return "Loading conversation…", chatDim
 	case m.sidebarErr != nil:
 		return "Could not refresh sidebar sections · Ctrl+R retry", chatAlert
+	case len(m.pendingReviews()) > 0:
+		return "Ctrl+G Review cards", chatTitle
 	default:
 		if index := m.selectedIndex(); index >= 0 && m.bots[index].Awaiting() {
 			return "Waiting for your input · gb pending", chatAlert
@@ -277,6 +291,9 @@ func (m *chatModel) View() string {
 	}
 	if !m.fits() {
 		return "Enlarge the terminal to open chat.\nCtrl+C quit"
+	}
+	if m.cardPanel != nil {
+		return m.viewCard()
 	}
 	sidebar := m.showSidebar()
 	var main string

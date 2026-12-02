@@ -42,11 +42,17 @@ type Entry struct {
 	Message *SendMessage `json:"message,omitempty"`
 
 	// card resolution state (send-message)
-	RespondedValue  *string `json:"respondedValue,omitempty"`
-	WidgetDismissed bool    `json:"widgetDismissed,omitempty"`
-	WidgetSkipped   bool    `json:"widgetSkipped,omitempty"`
-	FormResolution  string  `json:"formResolution,omitempty"`
-	SecretProvided  bool    `json:"secretProvided,omitempty"`
+	RespondedValue     *string             `json:"respondedValue,omitempty"`
+	WidgetDismissed    bool                `json:"widgetDismissed,omitempty"`
+	WidgetSkipped      bool                `json:"widgetSkipped,omitempty"`
+	FormResolution     string              `json:"formResolution,omitempty"`
+	SecretProvided     bool                `json:"secretProvided,omitempty"`
+	SessionID          string              `json:"sessionId,omitempty"`
+	DraftSendState     string              `json:"draftSendState,omitempty"`
+	DraftSaveState     string              `json:"draftSaveState,omitempty"`
+	DraftReplaces      string              `json:"draftReplaces,omitempty"`
+	DraftRoute         *DraftRoute         `json:"draftRoute,omitempty"`
+	DraftRouteVerified *VerifiedDraftRoute `json:"draftRouteVerified,omitempty"`
 	// files attached to a user message: [{url, byteSize}]
 	Attachments []struct {
 		URL      string  `json:"url"`
