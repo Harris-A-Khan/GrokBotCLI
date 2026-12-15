@@ -180,3 +180,49 @@ func TestCloudRouteRefreshAndDelivery(t *testing.T) {
 		})
 	}
 }
+
+func TestChatStartupSkipsStaleGateway(t *testing.T) {
+	t.Setenv("GB_HOME", t.TempDir())
+	t.Setenv("GB_PROFILE", "test")
+	t.Setenv("CURSOR_ACCESS_TOKEN", "synthetic-session")
+	t.Setenv("GB_GATEWAY_URL", "")
+	t.Setenv("GB_GATEWAY_TOKEN", "")
+	t.Setenv("GB_ALLOW_LOCAL_GATEWAY", "1")
+	profile, err := config.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("startup used the stale gateway")
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer old.Close()
+	if err := profile.SaveBox(&config.BoxConn{GatewayURL: old.URL, GatewayToken: "stale"}); err != nil {
+		t.Fatal(err)
+	}
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/listAgents" || r.Header.Get("Authorization") != "Bearer fresh" {
+			t.Error("unexpected gateway request")
+		}
+		fmt.Fprint(w, `[{"id":"bot-id","name":"TestBot"}]`)
+	}))
+	defer gateway.Close()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req struct{ Wake bool }
+		if r.URL.Path != "/aiserver.v1.GrokBotService/EnsureSandBox" || json.NewDecoder(r.Body).Decode(&req) != nil || !req.Wake {
+			t.Error("expected a wake request")
+		}
+		fmt.Fprintf(w, `{"gatewayUrl":%q,"gatewayToken":"fresh"}`, gateway.URL)
+	}))
+	defer backend.Close()
+	t.Setenv("GB_BACKEND_URL", backend.URL)
+	client, err := api.Open("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := newChatModel(context.Background(), client)
+	m.Update(m.loadRoster()())
+	if m.rosterErr != nil || m.selected != "bot-id" {
+		t.Fatalf("selected %q, error %v", m.selected, m.rosterErr)
+	}
+}

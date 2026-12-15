@@ -18,6 +18,7 @@ import (
 )
 
 type chatClient interface {
+	Connect(context.Context) error
 	Agents(context.Context, bool) ([]api.Agent, error)
 	Sidebar(context.Context) (api.Sidebar, error)
 	Tail(context.Context, string, int, float64) (*api.Page, error)
@@ -99,6 +100,7 @@ type chatModel struct {
 	selected          string
 	composing         bool
 	rosterLoading     bool
+	rosterLoaded      bool
 	historyLoading    bool
 	historyGeneration int
 	ticks             int
@@ -146,14 +148,24 @@ func nextChatTick() tea.Cmd {
 	return tea.Tick(3*time.Second, func(t time.Time) tea.Msg { return chatTick(t) })
 }
 
+func (m *chatModel) needsLogin() bool {
+	return errors.Is(m.rosterErr, auth.ErrNotLoggedIn) || errors.Is(m.rosterErr, auth.ErrSignedOut)
+}
+
 func (m *chatModel) loadRoster() tea.Cmd {
 	if m.rosterLoading {
 		return nil
 	}
 	m.rosterLoading = true
+	connect := !m.rosterLoaded
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 20*time.Second)
 		defer cancel()
+		if connect {
+			if err := m.client.Connect(ctx); err != nil {
+				return chatRoster{err: err}
+			}
+		}
 		bots, err := m.client.Agents(ctx, true)
 		return chatRoster{bots, err}
 	}
@@ -220,6 +232,7 @@ func (m *chatModel) acceptRoster(msg chatRoster) tea.Cmd {
 	if msg.err != nil {
 		return nil
 	}
+	m.rosterLoaded = true
 	m.bots = append(m.bots[:0], msg.bots...)
 	m.orderRoster()
 	if m.selectedIndex() >= 0 {
@@ -350,6 +363,8 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var roster tea.Cmd
 		if m.ticks%4 == 0 {
 			roster = tea.Batch(m.loadRoster(), m.loadSidebar())
+		} else if !m.rosterLoaded && m.ticks < 4 && !m.needsLogin() {
+			roster = m.loadRoster()
 		}
 		return m, tea.Batch(nextChatTick(), m.loadHistory(), roster)
 	case chatRoster:

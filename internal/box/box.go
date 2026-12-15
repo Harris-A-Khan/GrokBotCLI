@@ -205,6 +205,22 @@ func (c *Client) UsesGatewayOverride() bool {
 	return os.Getenv("GB_GATEWAY_URL") != "" && os.Getenv("GB_GATEWAY_TOKEN") != ""
 }
 
+// Connect refreshes the route before starting an interactive session. A saved
+// gateway can outlive its box and consume the entire request timeout.
+func (c *Client) Connect(ctx context.Context) error {
+	if c.UsesGatewayOverride() {
+		return nil
+	}
+	b, _, err := Ensure(ctx, c.P, true)
+	if err != nil {
+		return err
+	}
+	c.mu.Lock()
+	c.conn = b
+	c.mu.Unlock()
+	return nil
+}
+
 // connection returns the gateway connection. stale != nil means that connection just failed and must be
 // replaced; concurrent callers that saw the same stale connection share one EnsureSandBox (single-flight).
 func (c *Client) connection(ctx context.Context, stale *config.BoxConn, wake bool) (*config.BoxConn, error) {

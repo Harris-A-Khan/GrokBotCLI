@@ -40,6 +40,8 @@ func newChatDemo() *chatDemo {
 	}}
 }
 
+func (d *chatDemo) Connect(context.Context) error { return nil }
+
 func (d *chatDemo) Agents(context.Context, bool) ([]api.Agent, error) {
 	return []api.Agent{
 		{ID: "atlas", Name: "Atlas"},

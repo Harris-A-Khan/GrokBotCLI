@@ -1,7 +1,7 @@
 package cli
 
 import (
-	"errors"
+	"fmt"
 	"strings"
 	"unicode"
 
@@ -9,7 +9,6 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"gb/internal/api"
-	"gb/internal/auth"
 )
 
 var (
@@ -69,7 +68,11 @@ func (m *chatModel) renderHistory() {
 	oldOffset := m.transcript.YOffset
 	if len(m.entries) == 0 {
 		placeholder := "No messages yet."
-		if m.historyLoading {
+		if !m.rosterLoaded && m.rosterErr != nil {
+			placeholder = "Could not load bots. Ctrl+R to retry."
+		} else if m.rosterLoading && !m.rosterLoaded {
+			placeholder = "Connecting…"
+		} else if m.historyLoading {
 			placeholder = "Loading conversation…"
 		} else if m.historyErr != nil {
 			placeholder = "Conversation unavailable."
@@ -219,12 +222,17 @@ func (m *chatModel) sidebar(width int, divider bool) string {
 	if len(m.bots) == 0 {
 		message := "No bots found"
 		switch {
-		case errors.Is(m.rosterErr, auth.ErrNotLoggedIn), errors.Is(m.rosterErr, auth.ErrSignedOut):
+		case m.needsLogin():
 			message = "Sign in with gb login"
+		case m.rosterErr != nil && !m.rosterLoaded:
+			message = "Retrying…"
 		case m.rosterErr != nil:
 			message = "Could not load bots"
 		case m.rosterLoading:
 			message = "Loading bots…"
+			if m.ticks > 0 {
+				message = fmt.Sprintf("Loading bots… %ds", m.ticks*3)
+			}
 		}
 		lines = append(lines, " "+chatDim.Render(message))
 	}

@@ -77,3 +77,27 @@ func TestChatSidebarUsesSyncedOrder(t *testing.T) {
 		t.Errorf("selection changed: %d", model.selectedIndex())
 	}
 }
+
+func TestChatStartupRetry(t *testing.T) {
+	m := newChatModel(context.Background(), newChatDemo())
+	m.resize(100, 24)
+	m.Init()
+	m.renderHistory()
+	m.Update(chatTick{})
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Loading bots… 3s") || strings.Contains(view, "No messages yet") {
+		t.Fatalf("unexpected startup screen: %s", view)
+	}
+	m.Update(chatRoster{err: context.DeadlineExceeded})
+	if view := ansi.Strip(m.View()); !strings.Contains(view, "Retrying") || !strings.Contains(view, "Ctrl+R") {
+		t.Fatalf("missing retry hint: %s", view)
+	}
+	m.Update(chatTick{})
+	if !m.rosterLoading {
+		t.Fatal("did not retry initial connection")
+	}
+	m.Update(chatRoster{bots: []api.Agent{{ID: "bot", Name: "Bot"}}})
+	m.Update(chatTick{})
+	if m.rosterLoading || m.selected != "bot" {
+		t.Fatal("did not return to normal polling after recovery")
+	}
+}
