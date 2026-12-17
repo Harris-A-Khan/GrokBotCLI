@@ -19,15 +19,27 @@ type chatCardResult struct {
 	err error
 }
 
+type cardSelection struct {
+	option int
+	picks  map[int]bool
+}
+
+func (s cardSelection) chosen(i int, multi bool) bool {
+	if multi {
+		return s.picks[i]
+	}
+	return s.option == i
+}
+
 type chatCardPanel struct {
-	reviews  []api.CardReview
-	index    int
-	option   int
-	picks    map[int]bool
-	confirm  api.CardResponse
-	busy     bool
-	status   string
-	viewport viewport.Model
+	reviews []api.CardReview
+	index   int
+	cardSelection
+	selections map[int]cardSelection
+	confirm    api.CardResponse
+	busy       bool
+	status     string
+	viewport   viewport.Model
 }
 
 func (m *chatModel) cardKey(entryID string) string {
@@ -57,7 +69,7 @@ func (m *chatModel) openCards() {
 	if len(reviews) == 0 {
 		return
 	}
-	m.cardPanel = &chatCardPanel{reviews: reviews, picks: map[int]bool{}, viewport: viewport.New(1, 1)}
+	m.cardPanel = &chatCardPanel{reviews: reviews, cardSelection: cardSelection{picks: map[int]bool{}}, selections: make(map[int]cardSelection), viewport: viewport.New(1, 1)}
 	m.renderCard()
 }
 
@@ -96,8 +108,16 @@ func (m *chatModel) cardAction(key string) tea.Cmd {
 		if key == "left" {
 			offset = -1
 		}
-		panel.index = max(0, min(len(panel.reviews)-1, panel.index+offset))
-		panel.option, panel.picks = 0, map[int]bool{}
+		next := max(0, min(len(panel.reviews)-1, panel.index+offset))
+		if next == panel.index {
+			return nil
+		}
+		panel.selections[panel.index] = panel.cardSelection
+		panel.index = next
+		panel.cardSelection = panel.selections[next]
+		if panel.picks == nil {
+			panel.picks = make(map[int]bool)
+		}
 		panel.status = ""
 		panel.viewport.GotoTop()
 		m.renderCard()
@@ -118,6 +138,13 @@ func (m *chatModel) cardAction(key string) tea.Cmd {
 	}
 
 	question := card.Question
+	panel.status = ""
+	if len(key) == 1 && key[0] >= '1' && key[0] <= '9' && int(key[0]-'1') < len(question.Options) {
+		panel.option = int(key[0] - '1')
+		if question.MultiSelect {
+			key = " "
+		}
+	}
 	switch key {
 	case "up":
 		panel.option = max(0, panel.option-1)
@@ -132,12 +159,14 @@ func (m *chatModel) cardAction(key string) tea.Cmd {
 	case "enter":
 		var choices []string
 		for i := range question.Options {
-			if !question.MultiSelect && panel.option == i || question.MultiSelect && panel.picks[i] {
+			if panel.chosen(i, question.MultiSelect) {
 				choices = append(choices, fmt.Sprint(i+1))
 			}
 		}
 		if len(choices) > 0 {
 			panel.confirm = api.CardResponse{Action: "answer", Values: choices}
+		} else {
+			panel.status = "Select at least one option with Space"
 		}
 	}
 	m.renderCard()
@@ -199,7 +228,7 @@ func (m *chatModel) renderCard() {
 		content = strings.Join(lines, "\n") + "\n\n" + chatText(email.Body)
 	} else {
 		question := card.Question
-		content = chatText(question.Prompt)
+		content = chatTitle.Render(chatText(question.Prompt))
 		if question.HelpText != "" {
 			content += "\n\n" + chatText(question.HelpText)
 		}
@@ -218,7 +247,11 @@ func (m *chatModel) renderCard() {
 					prefix += "[ ] "
 				}
 			}
-			content += prefix + chatText(option.Label)
+			label := fmt.Sprintf("%d. %s", i+1, chatText(option.Label))
+			if i == panel.option {
+				label = chatTitle.Render(label)
+			}
+			content += prefix + label
 			if option.Description != "" {
 				content += "\n    " + chatDim.Render(chatText(option.Description))
 			}
@@ -237,23 +270,37 @@ func (m *chatModel) renderCard() {
 func (m *chatModel) viewCard() string {
 	panel := m.cardPanel
 	card := panel.reviews[panel.index]
-	title, help := "Question", "↑↓ Choose · Enter Review answer · D Dismiss · ←→ Cards · Esc Back"
+	title, help := "Question", "↑↓ or 1–9 Choose · Enter Review · D Dismiss · ←→ Cards · Esc Back"
 	if card.Email != nil {
 		title, help = "Email draft", "S Review send · D Discard · ←→ Cards · Esc Back"
 	} else if card.Question.MultiSelect {
-		help = "↑↓ Choose · Space Select · Enter Review · ←→ Cards · Esc Back"
+		help = "Space or 1–9 Toggle · Enter Review · D Dismiss · ←→ Cards · Esc Back"
 	}
 	status := panel.status
 	switch {
 	case panel.busy:
 		help = "Waiting for Grok Bot…"
 	case panel.confirm.Action != "":
-		status = map[string]string{
-			"send":    "Send this email to the recipients shown above?",
-			"discard": "Discard this email draft?",
-			"dismiss": "Dismiss this question?",
-			"answer":  "Submit the selected answer?",
-		}[panel.confirm.Action]
+		switch panel.confirm.Action {
+		case "send":
+			email := card.Email
+			recipients := append([]string{}, email.To...)
+			recipients = append(recipients, email.CC...)
+			recipients = append(recipients, email.BCC...)
+			status = "Send to " + strings.Join(recipients, ", ") + "?"
+		case "discard":
+			status = "Discard draft “" + card.Email.Subject + "”?"
+		case "dismiss":
+			status = "Dismiss this question?"
+		case "answer":
+			var labels []string
+			for i, option := range card.Question.Options {
+				if panel.chosen(i, card.Question.MultiSelect) {
+					labels = append(labels, option.Label)
+				}
+			}
+			status = "Submit “" + strings.Join(labels, ", ") + "”?"
+		}
 		help = "Y Confirm · Esc Cancel · PgUp/PgDn Scroll"
 	case card.Unavailable != "":
 		status = card.Unavailable
@@ -265,7 +312,13 @@ func (m *chatModel) viewCard() string {
 		help = "←→ Cards · Esc Back"
 	}
 	header := fmt.Sprintf("%s  %d/%d", title, panel.index+1, len(panel.reviews))
-	return " " + chatTitle.Render(header) + "\n\n  " + strings.ReplaceAll(panel.viewport.View(), "\n", "\n  ") +
+	if i := m.selectedIndex(); i >= 0 {
+		header += "  ·  " + m.bots[i].Name
+	}
+	if panel.viewport.TotalLineCount() > panel.viewport.Height {
+		header += fmt.Sprintf("  ·  %.0f%%  ·  PgUp/PgDn", panel.viewport.ScrollPercent()*100)
+	}
+	return " " + chatTitle.Render(chatLineText(header, m.width-2)) + "\n\n  " + strings.ReplaceAll(panel.viewport.View(), "\n", "\n  ") +
 		"\n " + chatAlert.Render(chatLineText(status, m.width-2)) +
 		"\n " + chatDim.Render(chatLineText(help, m.width-2))
 }

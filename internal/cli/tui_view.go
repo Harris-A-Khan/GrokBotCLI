@@ -50,15 +50,33 @@ func (m *chatModel) chatWidth() int {
 
 func (m *chatModel) resize(width, height int) {
 	m.width, m.height = width, height
+	if m.finder != nil {
+		m.finder.input.Width = max(1, width-10)
+	}
 	transcriptWidth := max(1, m.chatWidth()-4)
 	if transcriptWidth != m.transcript.Width {
 		m.markdown = nil
 		m.messageCache = nil
 		m.transcript.Width = transcriptWidth
 	}
-	m.transcript.Height = max(1, height-8)
 	m.composer.SetWidth(max(3, m.chatWidth()-4))
-	m.composer.SetHeight(2)
+	m.fitComposer()
+}
+
+func (m *chatModel) fitComposer() {
+	rows := max(2, min(m.composer.LineCount(), 6, m.height/3))
+	height := max(1, m.height-6-rows)
+	if m.composer.Height() == rows && m.transcript.Height == height {
+		return
+	}
+	follow := m.transcript.AtBottom()
+	m.composer.SetHeight(rows)
+	m.transcript.Height = height
+	if follow {
+		m.transcript.GotoBottom()
+	} else {
+		m.transcript.SetYOffset(m.transcript.YOffset)
+	}
 }
 
 func (m *chatModel) renderHistory() {
@@ -104,6 +122,14 @@ func (m *chatModel) renderHistory() {
 			}
 			if review.Email != nil {
 				body = "Email draft · " + chatText(review.Email.Subject)
+				if len(review.Email.To) > 0 {
+					body += "\nTo  " + chatText(strings.Join(review.Email.To, ", "))
+				}
+			} else {
+				body = "Question · " + chatText(review.Question.Prompt)
+				for i, opt := range review.Question.Options {
+					body += fmt.Sprintf("\n  %d. %s", i+1, chatText(opt.Label))
+				}
 			}
 			body += "\n" + status
 		} else if entry.Message != nil && entry.Message.Type == "email-draft" && entry.DraftSendState != "" {
@@ -258,9 +284,10 @@ func (m *chatModel) status() (string, lipgloss.Style) {
 		return "Loading conversation…", chatDim
 	case m.sidebarErr != nil:
 		return "Could not refresh sidebar sections · Ctrl+R retry", chatAlert
-	case len(m.pendingReviews()) > 0:
-		return "Ctrl+G Review cards", chatTitle
 	default:
+		if n := len(m.pendingReviews()); n > 0 {
+			return fmt.Sprintf("Ctrl+G Review (%d)", n), chatTitle
+		}
 		if index := m.selectedIndex(); index >= 0 && m.bots[index].Awaiting() {
 			return "Waiting for your input · gb pending", chatAlert
 		}
@@ -282,9 +309,7 @@ func (m *chatModel) conversation() string {
 		}
 		botTitle = chatLineText(bot.Name, width-4-ansi.StringWidth(state)) + state
 	}
-	if m.simple {
-		botTitle = "Chat"
-	}
+
 	header := " " + chatTitle.Render(chatLineText(botTitle, width-2))
 	border := chatLine
 	if m.composing {
@@ -293,6 +318,12 @@ func (m *chatModel) conversation() string {
 	composer := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(border).
 		Padding(0, 1).Width(width - 2).Render(m.composer.View())
 	status, style := m.status()
+	if lines := m.composer.LineCount(); lines > 1 {
+		if status != "" {
+			status += " · "
+		}
+		status += fmt.Sprintf("%d lines", lines)
+	}
 	return lipgloss.NewStyle().Width(width).Render(
 		header + "\n\n" + lipgloss.NewStyle().Padding(0, 2).Render(m.transcript.View()) +
 			"\n" + composer + "\n " + style.Render(chatLineText(status, width-2)))
@@ -308,6 +339,9 @@ func (m *chatModel) View() string {
 	if m.cardPanel != nil {
 		return m.viewCard()
 	}
+	if m.finder != nil {
+		return m.viewFinder()
+	}
 	sidebar := m.showSidebar()
 	var main string
 	switch {
@@ -318,9 +352,9 @@ func (m *chatModel) View() string {
 	default:
 		main = m.sidebar(m.width, false)
 	}
-	help := "↑↓ Browse  ·  Enter Chat  ·  Ctrl+S Layout  ·  Ctrl+C Quit"
+	help := "Ctrl+F Find · ↑↓ Browse · Enter Chat · Ctrl+S Layout · Ctrl+C Quit"
 	if m.composing {
-		help = "Enter Send  ·  Esc Back  ·  Ctrl+S Layout  ·  Ctrl+J New line  ·  PgUp/PgDn Scroll"
+		help = "Ctrl+F Find · Enter Send · Esc Back · Ctrl+J New line · Ctrl+S Layout"
 	}
 	if !sidebar && !m.composing && m.rosterErr != nil {
 		help = m.rosterErr.Error()

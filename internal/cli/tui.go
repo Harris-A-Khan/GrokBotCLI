@@ -117,6 +117,7 @@ type chatModel struct {
 	attempts          map[string]chatAttempt
 	cardActions       map[string]string
 	cardPanel         *chatCardPanel
+	finder            *chatFinder
 
 	width, height int
 	composer      textarea.Model
@@ -136,6 +137,7 @@ func newChatModel(ctx context.Context, client chatClient) *chatModel {
 	composer.Placeholder = "Write a message"
 	composer.ShowLineNumbers = false
 	composer.CharLimit = 0
+	composer.MaxHeight = 0 // Disable the 99-line input cap. SetHeight controls visible rows.
 	composer.FocusedStyle.CursorLine = composer.FocusedStyle.Base
 	return &chatModel{
 		ctx: ctx, client: client, composer: composer, transcript: viewport.New(1, 1),
@@ -396,6 +398,7 @@ func (m *chatModel) reconcileOutbox() {
 }
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	defer m.fitComposer()
 	switch msg := msg.(type) {
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
@@ -468,6 +471,9 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case tea.KeyMsg:
 		return m, m.key(msg)
 	case tea.MouseMsg:
+		if m.finder != nil {
+			return m, nil
+		}
 		if m.cardPanel != nil {
 			var cmd tea.Cmd
 			m.cardPanel.viewport, cmd = m.cardPanel.viewport.Update(msg)
@@ -484,6 +490,11 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	}
 
+	if m.finder != nil {
+		var cmd tea.Cmd
+		m.finder.input, cmd = m.finder.input.Update(msg)
+		return m, cmd
+	}
 	if m.composing {
 		var cmd tea.Cmd
 		m.composer, cmd = m.composer.Update(msg)
@@ -502,7 +513,12 @@ func (m *chatModel) key(key tea.KeyMsg) tea.Cmd {
 	if m.cardPanel != nil {
 		return m.cardAction(key.String())
 	}
+	if m.finder != nil {
+		return m.findKey(key)
+	}
 	switch key.String() {
+	case "ctrl+f":
+		return m.openFinder()
 	case "ctrl+g":
 		m.openCards()
 		return nil

@@ -95,12 +95,17 @@ A dot marks unread conversations. Messages render Markdown headings, lists,
 tables, links, quotes and highlighted code blocks.
 
 Use `gb tui --simple` for a conversation picker and a full-width chat. Press
-**Ctrl+S** to switch layouts at any time.
+**Ctrl+S** to switch layouts. In either layout, press **Ctrl+F** from the list
+or a chat and type part of a bot or group name. Use **↑/↓** and **Enter** to
+open a match, or **Esc** to cancel. Switching conversations keeps your draft
+until you quit. Multiline drafts show a line count and expand up to six rows.
 
 Press **Ctrl+G** to review cards in the current conversation. Use **←/→** to
 choose a card and **Page Up/Down** to read it. For an email draft, press **S**
 to review sending or **D** to review discarding, then **Y** to confirm.
-For choice questions, select an option and press **Enter** to review your answer,
+For questions, use **↑/↓** or **1–9** to choose. For multiple selections,
+**Space** toggles the highlighted option and **1–9** toggles it directly.
+Press **Enter** to review your answer,
 then **Y** to submit. **Esc** cancels confirmation or closes the review.
 
 - **↑/↓** to pick a conversation, **Enter** to open it, and **Esc** or **Tab** to return to the list.
