@@ -16,6 +16,7 @@ import (
 
 	"gb/internal/api"
 	"gb/internal/auth"
+	"gb/internal/config"
 )
 
 type chatClient interface {
@@ -31,6 +32,7 @@ func cmdTUI(ctx context.Context, e *env) error {
 	if e.json || len(e.a.pos) > 1 {
 		return usage("gb tui [bot] [--simple] [--demo] [--account NAME]")
 	}
+	var profile *config.Profile
 	var client chatClient
 	if e.a.bool("demo") {
 		client = newChatDemo()
@@ -40,8 +42,10 @@ func cmdTUI(ctx context.Context, e *env) error {
 			return err
 		}
 		client = x
+		profile = x.P
 	}
 	model := newChatModel(ctx, client)
+	model.profile = profile
 	model.demo = e.a.bool("demo")
 	model.simple = e.a.bool("simple")
 	if len(e.a.pos) == 1 {
@@ -110,7 +114,14 @@ type chatModel struct {
 	rosterErr         error
 	historyErr        error
 	entries           []api.Entry
-	drafts            map[string]string
+	profile           *config.Profile
+	draftErrors       map[string]error
+	drafts            map[string]chatDraft
+	suggestions       chatSuggestions
+	rawMarkdown       bool
+	notice            string
+	spin              int
+	animating         bool
 	sending           map[string]bool
 	outbox            map[string][]api.Entry
 	sendErrors        map[string]error
@@ -141,7 +152,7 @@ func newChatModel(ctx context.Context, client chatClient) *chatModel {
 	composer.FocusedStyle.CursorLine = composer.FocusedStyle.Base
 	return &chatModel{
 		ctx: ctx, client: client, composer: composer, transcript: viewport.New(1, 1),
-		drafts: map[string]string{}, sending: map[string]bool{}, sendErrors: map[string]error{},
+		draftErrors: map[string]error{}, drafts: map[string]chatDraft{}, sending: map[string]bool{}, sendErrors: map[string]error{},
 		outbox: map[string][]api.Entry{}, attempts: map[string]chatAttempt{}, cardActions: map[string]string{},
 	}
 }
@@ -191,7 +202,7 @@ func (m *chatModel) loadSidebar() tea.Cmd {
 }
 
 func (m *chatModel) loadHistory() tea.Cmd {
-	if m.selected == "" || m.historyLoading {
+	if m.selected == "" || m.historyLoading || m.offline() {
 		return nil
 	}
 	m.historyLoading = true
@@ -213,10 +224,17 @@ func (m *chatModel) selectBot(id string) tea.Cmd {
 		return nil
 	}
 	if m.selected != "" {
-		m.drafts[m.selected] = m.composer.Value()
+		m.autosaveDraft()
 	}
+	m.suggestions.active = false
+	m.notice = ""
 	m.selected = id
-	m.composer.SetValue(m.drafts[id])
+	m.restoreDraft(id)
+	if m.sending[id] {
+		m.composer.Reset()
+	} else {
+		m.composer.SetValue(m.drafts[id].Text)
+	}
 	m.entries, m.historyErr, m.historyLoading = nil, nil, false
 	m.historyGeneration++
 	m.transcript.SetContent("")
@@ -236,15 +254,33 @@ func (m *chatModel) selectedIndex() int {
 	return -1
 }
 
+func (m *chatModel) offline() bool {
+	return !m.rosterLoaded && len(m.bots) > 0 && m.rosterErr != nil
+}
+
 func (m *chatModel) acceptRoster(msg chatRoster) tea.Cmd {
 	m.rosterLoading, m.rosterErr = false, msg.err
 	if msg.err != nil {
-		return nil
+		// A cached roster only enables draft editing. Keep retrying Connect.
+		if m.profile == nil || m.needsLogin() || m.rosterLoaded || len(m.bots) > 0 {
+			return nil
+		}
+		var cached struct {
+			Agents []api.Agent `json:"agents"`
+		}
+		if m.profile.ReadJSON(config.AgentsCache, &cached) != nil || len(cached.Agents) == 0 {
+			return nil
+		}
+		msg.bots = cached.Agents
 	}
-	m.rosterLoaded = true
+	firstLive := !m.rosterLoaded && msg.err == nil
+	m.rosterLoaded = msg.err == nil
 	m.bots = append(m.bots[:0], msg.bots...)
 	m.orderRoster()
 	if m.selectedIndex() >= 0 {
+		if firstLive {
+			return m.loadHistory()
+		}
 		return nil
 	}
 	if len(m.bots) == 0 {
@@ -341,7 +377,7 @@ func (m *chatModel) focusComposer(focus bool) tea.Cmd {
 func (m *chatModel) send() tea.Cmd {
 	index := m.selectedIndex()
 	prompt := strings.TrimSpace(m.composer.Value())
-	if index < 0 || prompt == "" || m.sending[m.selected] {
+	if m.offline() || index < 0 || prompt == "" || m.sending[m.selected] {
 		return nil
 	}
 	bot := m.bots[index]
@@ -355,7 +391,9 @@ func (m *chatModel) send() tea.Cmd {
 		Kind: "message", Role: "user", Content: prompt, ClientNonce: attempt.nonce,
 		TimestampMs: float64(time.Now().UnixMilli()),
 	})
-	delete(m.drafts, bot.ID)
+	draft := m.drafts[bot.ID]
+	draft.Text, draft.Nonce = attempt.draft, attempt.nonce
+	m.persistDraft(bot.ID, draft)
 	m.composer.Reset()
 	m.renderHistory()
 	m.transcript.GotoBottom()
@@ -364,7 +402,11 @@ func (m *chatModel) send() tea.Cmd {
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 2*time.Minute)
 		defer cancel()
-		result, err := m.client.Send(ctx, &bot, prompt, api.SendOpts{ClientNonce: attempt.nonce})
+		opts, err := draft.sendOptions(ctx, m.client, bot.ID, m.demo)
+		if err != nil {
+			return chatSent{botID: bot.ID, err: err, rejected: true}
+		}
+		result, err := m.client.Send(ctx, &bot, prompt, opts)
 		sent := chatSent{botID: bot.ID, err: checkDelivery(result, err, false)}
 		if result != nil {
 			sent.rejected = result.Delivery == "rejected"
@@ -398,8 +440,33 @@ func (m *chatModel) reconcileOutbox() {
 }
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	model, cmd := m.updateChat(msg)
+	if frame := m.activityFrame(); frame != nil {
+		return model, tea.Batch(cmd, frame)
+	}
+	return model, cmd
+}
+
+func (m *chatModel) updateChat(msg tea.Msg) (tea.Model, tea.Cmd) {
 	defer m.fitComposer()
 	switch msg := msg.(type) {
+	case chatFrame:
+		m.animating = false
+		m.spin++
+		return m, nil
+	case chatChoicesLoaded:
+		s := &m.suggestions
+		if msg.generation == s.generation {
+			s.loading--
+			if msg.apps {
+				s.apps = msg.choices
+				s.problem = msg.problem
+			} else {
+				s.files = msg.choices
+			}
+			m.filterChoices()
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.resize(msg.Width, msg.Height)
 		m.renderHistory()
@@ -410,7 +477,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		var roster tea.Cmd
 		if m.ticks%4 == 0 {
 			roster = tea.Batch(m.loadRoster(), m.loadSidebar())
-		} else if !m.rosterLoaded && m.ticks < 4 && !m.needsLogin() {
+		} else if m.thinking() || !m.rosterLoaded && m.ticks < 4 && !m.needsLogin() {
 			roster = m.loadRoster()
 		}
 		return m, tea.Batch(nextChatTick(), m.loadHistory(), roster)
@@ -432,6 +499,7 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyLoading, m.historyErr = false, msg.err
 		if msg.err == nil {
 			m.entries = msg.entries
+			m.confirmRecoveredDraft(msg.entries)
 			m.reconcileOutbox()
 			m.renderHistory()
 		}
@@ -455,10 +523,16 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		if msg.err != nil {
 			m.sendErrors[msg.botID] = msg.err
-			m.drafts[msg.botID] = attempt.draft
+			if msg.rejected {
+				d := m.drafts[msg.botID]
+				d.Nonce = ""
+				m.persistDraft(msg.botID, d)
+			}
 			if msg.botID == m.selected {
 				m.composer.SetValue(attempt.draft)
 			}
+		} else {
+			m.persistDraft(msg.botID, chatDraft{})
 		}
 		if msg.botID == m.selected {
 			m.reconcileOutbox()
@@ -498,6 +572,10 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 	if m.composing {
 		var cmd tea.Cmd
 		m.composer, cmd = m.composer.Update(msg)
+		if m.suggestions.active && m.composer.Value() != m.drafts[m.selected].Text {
+			m.suggestions.active = false
+		}
+		m.autosaveDraft()
 		return m, cmd
 	}
 	return m, nil
@@ -516,8 +594,28 @@ func (m *chatModel) key(key tea.KeyMsg) tea.Cmd {
 	if m.finder != nil {
 		return m.findKey(key)
 	}
+	m.notice = ""
+	if m.composing && m.suggestions.active {
+		s := &m.suggestions
+		switch key.String() {
+		case "esc":
+			s.active = false
+			return nil
+		case "down", "ctrl+n":
+			s.index = min(max(0, len(s.rows)-1), s.index+1)
+			return nil
+		case "up", "ctrl+p":
+			s.index = max(0, s.index-1)
+			return nil
+		case "enter", "tab":
+			return m.choose()
+		default:
+			s.active = false
+		}
+	}
 	switch key.String() {
 	case "ctrl+f":
+		m.suggestions.active = false
 		return m.openFinder()
 	case "ctrl+g":
 		m.openCards()
@@ -527,7 +625,7 @@ func (m *chatModel) key(key tea.KeyMsg) tea.Cmd {
 	case "esc":
 		return m.focusComposer(false)
 	case "ctrl+r":
-		return tea.Batch(m.loadRoster(), m.loadSidebar(), m.loadHistory())
+		return m.refreshChat()
 	case "ctrl+s":
 		followLatest := m.transcript.AtBottom()
 		m.simple = !m.simple
@@ -574,10 +672,15 @@ func (m *chatModel) key(key tea.KeyMsg) tea.Cmd {
 		return m.send()
 	case "ctrl+j", "alt+enter":
 		m.composer.InsertRune('\n')
+		m.autosaveDraft()
 		return nil
 	}
 
 	var cmd tea.Cmd
 	m.composer, cmd = m.composer.Update(key)
+	m.autosaveDraft()
+	if !key.Paste && (key.Type == tea.KeyRunes || key.Type == tea.KeyBackspace || key.Type == tea.KeyDelete) {
+		return tea.Batch(cmd, m.updateSuggestions())
+	}
 	return cmd
 }

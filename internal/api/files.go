@@ -10,7 +10,9 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
+
+	"gb/internal/auth"
+	"gb/internal/box"
 )
 
 // Upload limits the desktop app enforces before sending a file to a bot.
@@ -63,7 +65,7 @@ func (a *API) UploadStream(ctx context.Context, agentID, filename string, r io.R
 	if limit := UploadLimit(filename); size > limit {
 		return "", &TooLarge{filename, size, limit}
 	}
-	id := strconv.FormatInt(time.Now().UnixNano(), 36)
+	id := auth.UUID()
 	buf := make([]byte, chunkBytes)
 	for off := int64(0); ; {
 		n, err := io.ReadFull(r, buf)
@@ -76,7 +78,18 @@ func (a *API) UploadStream(ctx context.Context, agentID, filename string, r io.R
 		var res struct {
 			CommittedPath string `json:"committedPath"`
 		}
-		if err := a.Call(ctx, "uploadAttachmentChunk", map[string]any{
+		if !a.UsesGatewayOverride() && agentID != "" {
+			var reply struct {
+				Path string `json:"path"`
+			}
+			err = box.Backend(ctx, a.P, "aiserver.v1.GrokBotService/UploadGrokBotAgentAttachmentChunk", map[string]any{
+				"agentId": agentID, "fileName": filename, "uploadId": id, "offset": strconv.FormatInt(off, 10), "totalSize": strconv.FormatInt(size, 10), "data": buf[:n],
+			}, &reply)
+			if err != nil {
+				return "", err
+			}
+			res.CommittedPath = reply.Path
+		} else if err := a.Call(ctx, "uploadAttachmentChunk", map[string]any{
 			"agentId": agentID, "filename": filename, "uploadId": id,
 			"offset": off, "totalSize": size, "bytesBase64": base64.StdEncoding.EncodeToString(buf[:n]),
 		}, &res); err != nil {

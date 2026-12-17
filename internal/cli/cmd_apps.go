@@ -35,7 +35,7 @@ type mcpServer struct {
 	AccountKey         string `json:"accountKey"`
 	Status             string `json:"status"`
 	Transport          string `json:"transport"`
-	ToolCount          int    `json:"toolCount"`
+	ToolCount          *int   `json:"toolCount,omitempty"`
 	IsTeamServer       bool   `json:"isTeamServer"`
 	CustomInstructions string `json:"customInstructions"`
 	URL                string `json:"url"`
@@ -143,7 +143,7 @@ func cmdApps(ctx context.Context, e *env) error {
 	}
 	switch sub {
 	case "list", "ls":
-		rows, err := mcpState(ctx, x)
+		rows, err := displayServers(ctx, x)
 		if err != nil {
 			return err
 		}
@@ -159,7 +159,11 @@ func cmdApps(ctx context.Context, e *env) error {
 				if s.IsTeamServer {
 					scope = "team"
 				}
-				t = append(t, []string{s.Name, s.Status, s.AccountKey, strconv.Itoa(s.ToolCount), s.Transport, scope, short(s.ID)})
+				count := "—"
+				if s.ToolCount != nil {
+					count = strconv.Itoa(*s.ToolCount)
+				}
+				t = append(t, []string{s.Name, s.Status, s.AccountKey, count, s.Transport, scope, short(s.ID)})
 			}
 			table(w, []string{"APP", "STATUS", "ACCOUNT", "TOOLS", "TRANSPORT", "SCOPE", "ID"}, t)
 		})

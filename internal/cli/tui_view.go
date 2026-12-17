@@ -65,12 +65,14 @@ func (m *chatModel) resize(width, height int) {
 
 func (m *chatModel) fitComposer() {
 	rows := max(2, min(m.composer.LineCount(), 6, m.height/3))
-	height := max(1, m.height-6-rows)
-	if m.composer.Height() == rows && m.transcript.Height == height {
+	if rows != m.composer.Height() {
+		m.composer.SetHeight(rows)
+	}
+	height := max(1, m.height-6-rows-m.suggestionHeight())
+	if m.transcript.Height == height {
 		return
 	}
 	follow := m.transcript.AtBottom()
-	m.composer.SetHeight(rows)
 	m.transcript.Height = height
 	if follow {
 		m.transcript.GotoBottom()
@@ -91,7 +93,9 @@ func (m *chatModel) renderHistory() {
 	}
 	if len(entries) == 0 {
 		placeholder := "No messages yet."
-		if !m.rosterLoaded && m.rosterErr != nil {
+		if m.offline() {
+			placeholder = "Offline · waiting for conversation history"
+		} else if !m.rosterLoaded && m.rosterErr != nil {
 			placeholder = "Could not load bots. Ctrl+R to retry."
 		} else if m.rosterLoading && !m.rosterLoaded {
 			placeholder = "Connecting…"
@@ -153,7 +157,7 @@ func (m *chatModel) renderHistory() {
 		width := m.transcript.Width
 		message := entry.Kind == "message" || (entry.Kind == "send-message" && entry.Message != nil && entry.Message.Type == "text")
 		rendered := ""
-		if message {
+		if message && !m.rawMarkdown {
 			rendered = m.messageCache[body]
 			if rendered == "" {
 				if m.markdown == nil {
@@ -170,7 +174,7 @@ func (m *chatModel) renderHistory() {
 		if strings.TrimSpace(ansi.Strip(rendered)) == "" {
 			rendered = ansi.Hardwrap(ansi.Wrap(strings.Trim(body, "\n"), width, ""), width, true)
 		}
-		if message {
+		if message && !m.rawMarkdown {
 			messageCache[body] = rendered
 		}
 		blocks = append(blocks, style.Render(chatLineText(byline, width))+"\n"+rendered)
@@ -272,10 +276,14 @@ func (m *chatModel) sidebar(width int, divider bool) string {
 
 func (m *chatModel) status() (string, lipgloss.Style) {
 	switch {
+	case m.draftErrors[m.selected] != nil:
+		return m.draftErrors[m.selected].Error(), chatAlert
 	case m.sendErrors[m.selected] != nil:
 		return m.sendErrors[m.selected].Error(), chatAlert
 	case m.sending[m.selected]:
 		return "Sending…", chatDim
+	case m.notice != "":
+		return m.notice, chatDim
 	case m.historyErr != nil:
 		return m.historyErr.Error(), chatAlert
 	case m.rosterErr != nil:
@@ -304,6 +312,9 @@ func (m *chatModel) conversation() string {
 	if idx := m.selectedIndex(); idx >= 0 {
 		bot := m.bots[idx]
 		state := " · " + agentStatus(bot)
+		if m.thinking() {
+			state = " · " + m.activityLabel()
+		}
 		if bot.IsGroup {
 			state = " · Group chat" + state
 		}
@@ -318,6 +329,18 @@ func (m *chatModel) conversation() string {
 	composer := lipgloss.NewStyle().Border(lipgloss.RoundedBorder()).BorderForeground(border).
 		Padding(0, 1).Width(width - 2).Render(m.composer.View())
 	status, style := m.status()
+	if !m.sending[m.selected] {
+		var files []string
+		for _, r := range m.drafts[m.selected].Refs {
+			if r.Kind == "file" && r.valid(m.composer.Value()) {
+				files = append(files, r.Label)
+			}
+		}
+		if len(files) > 0 && m.sendErrors[m.selected] == nil && m.draftErrors[m.selected] == nil {
+			status = "Attach on send · " + strings.Join(files, ", ")
+			style = chatTitle
+		}
+	}
 	if lines := m.composer.LineCount(); lines > 1 {
 		if status != "" {
 			status += " · "
@@ -326,7 +349,7 @@ func (m *chatModel) conversation() string {
 	}
 	return lipgloss.NewStyle().Width(width).Render(
 		header + "\n\n" + lipgloss.NewStyle().Padding(0, 2).Render(m.transcript.View()) +
-			"\n" + composer + "\n " + style.Render(chatLineText(status, width-2)))
+			"\n" + m.suggestionView() + composer + "\n " + style.Render(chatLineText(status, width-2)))
 }
 
 func (m *chatModel) View() string {
@@ -354,9 +377,13 @@ func (m *chatModel) View() string {
 	}
 	help := "Ctrl+F Find · ↑↓ Browse · Enter Chat · Ctrl+S Layout · Ctrl+C Quit"
 	if m.composing {
-		help = "Ctrl+F Find · Enter Send · Esc Back · Ctrl+J New line · Ctrl+S Layout"
+		help = "@ Mention · / Commands · Enter Send · Ctrl+J New line · Esc Back · Ctrl+F Find"
 	}
-	if !sidebar && !m.composing && m.rosterErr != nil {
+	if m.suggestions.active && m.composing {
+		help = "↑↓ Move · Tab/Enter Select · Esc Dismiss"
+	} else if m.offline() {
+		help = "Offline · drafts only · Ctrl+R retry · " + m.rosterErr.Error()
+	} else if !sidebar && !m.composing && m.rosterErr != nil {
 		help = m.rosterErr.Error()
 	}
 	return main + "\n " + chatDim.Render(chatLineText(help, m.width-2))

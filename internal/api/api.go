@@ -348,6 +348,7 @@ type SendResult struct {
 }
 
 type SendOpts struct {
+	RichText        string
 	ReplyToID       string
 	AttachmentPaths []string
 	AttachmentNames []string
@@ -367,6 +368,9 @@ func (a *API) Send(ctx context.Context, ag *Agent, prompt string, o SendOpts) (*
 		"agentId": ag.ID, "prompt": prompt, "clientNonce": nonce,
 		"directAddressedAcceptance": true, "source": "desktop", "sendSource": "chat", "initiator": "user",
 		"composedAtMs": time.Now().UnixMilli(),
+	}
+	if o.RichText != "" {
+		args["richText"] = o.RichText
 	}
 	if o.ReplyToID != "" {
 		args["replyToId"] = o.ReplyToID
@@ -413,12 +417,13 @@ func (a *API) sendThroughBackend(ctx context.Context, res *SendResult, prompt st
 		AgentID         string   `json:"agentId"`
 		MessageID       string   `json:"messageId"`
 		Text            string   `json:"text"`
+		RichText        string   `json:"richText,omitempty"`
 		SentAtMs        int64    `json:"sentAtMs,string"`
 		ReplyToID       string   `json:"replyToId,omitempty"`
 		AttachmentPaths []string `json:"attachmentPaths,omitempty"`
 		AttachmentNames []string `json:"attachmentNames,omitempty"`
 	}{
-		AgentID: res.Target.ID, MessageID: res.ClientNonce, Text: prompt, SentAtMs: time.Now().UnixMilli(),
+		AgentID: res.Target.ID, MessageID: res.ClientNonce, Text: prompt, RichText: opts.RichText, SentAtMs: time.Now().UnixMilli(),
 		ReplyToID: opts.ReplyToID, AttachmentPaths: opts.AttachmentPaths, AttachmentNames: opts.AttachmentNames,
 	}
 	var reply struct {
