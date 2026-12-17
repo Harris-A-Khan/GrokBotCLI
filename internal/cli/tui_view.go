@@ -2,6 +2,7 @@ package cli
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"unicode"
 
@@ -66,7 +67,11 @@ func (m *chatModel) renderHistory() {
 	}
 	atBottom := m.transcript.AtBottom()
 	oldOffset := m.transcript.YOffset
-	if len(m.entries) == 0 {
+	entries := m.entries
+	if pending := m.outbox[m.selected]; len(pending) > 0 {
+		entries = slices.Concat(entries, pending)
+	}
+	if len(entries) == 0 {
 		placeholder := "No messages yet."
 		if !m.rosterLoaded && m.rosterErr != nil {
 			placeholder = "Could not load bots. Ctrl+R to retry."
@@ -85,9 +90,9 @@ func (m *chatModel) renderHistory() {
 	if index := m.selectedIndex(); index >= 0 {
 		botName = m.bots[index].Name
 	}
-	blocks := make([]string, 0, len(m.entries))
+	blocks := make([]string, 0, len(entries))
 	messageCache := make(map[string]string)
-	for _, entry := range m.entries {
+	for _, entry := range entries {
 		if entry.Kind == "tool-call" || entry.Kind == "event" {
 			continue
 		}

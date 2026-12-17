@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -76,11 +77,13 @@ type chatHistory struct {
 
 type chatSent struct {
 	botID    string
+	echoID   string
 	rejected bool
 	err      error
 }
 
 type chatAttempt struct {
+	draft  string
 	prompt string
 	nonce  string
 }
@@ -109,6 +112,7 @@ type chatModel struct {
 	entries           []api.Entry
 	drafts            map[string]string
 	sending           map[string]bool
+	outbox            map[string][]api.Entry
 	sendErrors        map[string]error
 	attempts          map[string]chatAttempt
 	cardActions       map[string]string
@@ -136,7 +140,7 @@ func newChatModel(ctx context.Context, client chatClient) *chatModel {
 	return &chatModel{
 		ctx: ctx, client: client, composer: composer, transcript: viewport.New(1, 1),
 		drafts: map[string]string{}, sending: map[string]bool{}, sendErrors: map[string]error{},
-		attempts: map[string]chatAttempt{}, cardActions: map[string]string{},
+		outbox: map[string][]api.Entry{}, attempts: map[string]chatAttempt{}, cardActions: map[string]string{},
 	}
 }
 
@@ -215,7 +219,10 @@ func (m *chatModel) selectBot(id string) tea.Cmd {
 	m.historyGeneration++
 	m.transcript.SetContent("")
 	m.transcript.GotoTop()
-	return m.loadHistory()
+	cmd := m.loadHistory()
+	m.renderHistory()
+	m.transcript.GotoBottom()
+	return cmd
 }
 
 func (m *chatModel) selectedIndex() int {
@@ -338,17 +345,54 @@ func (m *chatModel) send() tea.Cmd {
 	bot := m.bots[index]
 	attempt := m.attempts[bot.ID]
 	if attempt.prompt != prompt {
-		attempt = chatAttempt{prompt, auth.UUID()}
-		m.attempts[bot.ID] = attempt
+		attempt = chatAttempt{prompt: prompt, nonce: auth.UUID()}
 	}
+	attempt.draft = m.composer.Value()
+	m.attempts[bot.ID] = attempt
+	m.outbox[bot.ID] = append(m.outbox[bot.ID], api.Entry{
+		Kind: "message", Role: "user", Content: prompt, ClientNonce: attempt.nonce,
+		TimestampMs: float64(time.Now().UnixMilli()),
+	})
+	delete(m.drafts, bot.ID)
+	m.composer.Reset()
+	m.renderHistory()
+	m.transcript.GotoBottom()
 	m.sending[bot.ID] = true
 	delete(m.sendErrors, bot.ID)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(m.ctx, 2*time.Minute)
 		defer cancel()
 		result, err := m.client.Send(ctx, &bot, prompt, api.SendOpts{ClientNonce: attempt.nonce})
-		return chatSent{bot.ID, result != nil && result.Delivery == "rejected", checkDelivery(result, err, false)}
+		sent := chatSent{botID: bot.ID, err: checkDelivery(result, err, false)}
+		if result != nil {
+			sent.rejected = result.Delivery == "rejected"
+			sent.echoID = result.EchoEntryID
+		}
+		return sent
 	}
+}
+
+// Keep local messages across stale polls until history contains their echoes.
+func (m *chatModel) reconcileOutbox() {
+	pending := m.outbox[m.selected]
+	if len(pending) == 0 {
+		return
+	}
+	for _, entry := range m.entries {
+		if entry.Kind != "message" || entry.Role != "user" {
+			continue
+		}
+		for i, local := range pending {
+			// Some history providers omit the nonce. Only match fresh user messages.
+			if entry.ClientNonce == local.ClientNonce || entry.ID == local.ClientNonce ||
+				(local.ID != "" && entry.ID == local.ID) ||
+				(entry.ClientNonce == "" && local.ID == "" && entry.TimestampMs >= local.TimestampMs && entry.Content == local.Content) {
+				pending = slices.Delete(pending, i, i+1)
+				break
+			}
+		}
+	}
+	m.outbox[m.selected] = pending
 }
 
 func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
@@ -385,24 +429,37 @@ func (m *chatModel) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.historyLoading, m.historyErr = false, msg.err
 		if msg.err == nil {
 			m.entries = msg.entries
+			m.reconcileOutbox()
 			m.renderHistory()
 		}
 		return m, nil
 	case chatSent:
 		delete(m.sending, msg.botID)
+		attempt := m.attempts[msg.botID]
 		if msg.err == nil || msg.rejected {
 			delete(m.attempts, msg.botID)
 		}
+		pending := m.outbox[msg.botID]
+		for i := range pending {
+			if pending[i].ClientNonce == attempt.nonce {
+				if msg.err != nil {
+					m.outbox[msg.botID] = slices.Delete(pending, i, i+1)
+				} else {
+					pending[i].ID = msg.echoID
+				}
+				break
+			}
+		}
 		if msg.err != nil {
 			m.sendErrors[msg.botID] = msg.err
-		} else {
-			delete(m.drafts, msg.botID)
+			m.drafts[msg.botID] = attempt.draft
 			if msg.botID == m.selected {
-				m.composer.Reset()
-				m.transcript.GotoBottom()
+				m.composer.SetValue(attempt.draft)
 			}
 		}
 		if msg.botID == m.selected {
+			m.reconcileOutbox()
+			m.renderHistory()
 			return m, tea.Batch(m.loadHistory(), m.loadRoster())
 		}
 		return m, nil
